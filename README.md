@@ -321,6 +321,10 @@ types, fields, examples, and interpolation rules, including the
 
 ## Execution and diagnostics
 
+The [execution flow and field guide](docs/CONFIGURATION.md#execution-order-selection-and-failure-behavior)
+shows when dot resolves each field, which commands run it, and the order of
+provider checks, package installs, actions, and links.
+
 Apply and dry-run build the same selected, resolved execution plan. Dry-run
 renders that plan without running provider, package, or action commands and
 without inspecting or changing link state. Its output describes intent, not

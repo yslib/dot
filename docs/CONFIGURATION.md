@@ -6,6 +6,9 @@ configuration. This document is the human-facing explanation of that schema;
 boundaries. When they differ, update `SCHEMA.txt` first and then synchronize
 this reference.
 
+The [execution flow](#execution-order-selection-and-failure-behavior) shows
+when each field takes effect and where each command stops.
+
 ## Configuration source acquisition
 
 `dot` acquires exactly one manifest. Acquisition does not import or merge other
@@ -967,28 +970,56 @@ currently inapplicable and makes no mutation. This policy is independent of
 
 ## Execution order, selection, and failure behavior
 
-The effective manifest is merged in this order: target, lexical profile
-ancestors from outermost to innermost, then the selected profile. A same-id
-replacement is a whole-record replacement at the deeper declaration's position.
-The resulting final effective declaration positions define this serial phase
-and subphase order:
+Every command first acquires the manifest (local file, HTTPS, or Git worktree)
+and validates every target and profile. This checks field types, references,
+and expression syntax. Runtime values such as `${env:HOME}` are read later,
+when the chosen command needs them.
 
-1. Providers in final effective provider declaration order. Every selected
-   provider completes its readiness lifecycle before any package starts; each
-   provider's `ensure` list retains its declared list order.
-2. Manual packages in final effective package declaration order.
-3. Provider-backed packages, grouped by final effective provider declaration
-   order and, within each provider group, by final effective package declaration
-   order.
-4. Actions in final effective action declaration order.
-5. Links in final effective link declaration order.
+```mermaid
+flowchart TD
+    load["Load and validate the whole manifest"] -->|list targets| targets["List targets by platform compatibility"]
+    load --> scope["Select target using platform and --target"]
+    scope -->|list profiles| profiles["List profiles in this target"]
+    scope --> merge["Start at target root and apply profiles down to --profile"]
+    merge -->|list jobs| catalog["List effective packages, actions and links"]
+    merge -->|check providers| check["For each provider, resolve activate and probe, then attempt probe once"]
+    merge --> jobs["Select jobs and include their required providers"]
+    jobs --> plan["Resolve selected fields and build the whole plan"]
+    plan -->|dry-run| preview["Display planned jobs and resolved values"]
+    plan -->|apply| providers["1. Check readiness of all selected providers"]
+    providers --> manual["2. Run manual package installs"]
+    manual --> installs["3. Run provider-backed installs, grouped by provider"]
+    installs --> actions["4. Run command and fetch actions in declaration order"]
+    actions --> links["5. Check for duplicate link targets, then reconcile links"]
+    links --> report["Report results and set the exit status"]
+```
 
-Manual packages therefore run after the complete provider-readiness phase and
-before provider-backed installs. Complete selection includes all effective
-providers and jobs. Exact selection filters the same phase sequence to the
-requested package, action, and link identities plus the providers required by
-selected provider-backed packages. The order of repeated CLI selectors is only
-selection input and never schedules work.
+Each deeper profile replaces a same-ID job as a whole and gives it the
+position of the deeper declaration. Within each numbered phase, jobs run
+serially in effective declaration order. Phase 3 follows provider order first,
+then package order within each provider. Omitting `--job` selects every
+effective provider and job. Repeated `--job` options filter that sequence and
+include the providers needed by selected packages, in the same order.
+
+| Phase | Configuration fields | When they take effect |
+| --- | --- | --- |
+| Select | `targets.<id>.platform`, `profiles` | Platform constraints determine compatibility. With no explicit target, exactly one must match. Omitting `--profile` selects the target root. |
+| Plan for apply or dry-run | `program`, `args`, `cwd`, `env`, resource paths | Resolve selected command fields, fetch locators and link paths before the first job starts. Provider commands resolve against the environment prepared with `activate`. Each command's `env` applies to its own child process. |
+| 1. Providers | `providers.<id>.activate`, `probe`, `ensure` | Apply the environment patch and run `probe`. Exit 0 means ready. If the probe fails to run or exits unsuccessfully, run the configured `ensure` commands in order, stopping on failure. After a successful ensure sequence, reapply `activate` and probe once more. |
+| 2. Manual packages | `packages.<id>.install.check`, `install.exec` | Run the package's own Command Action, using the check rules below. All selected providers have finished their readiness checks by this point. |
+| 3. Provider-backed packages | Package `provider`, `names`, `provider_args`, and the provider's `install` | During planning, each selected package supplies its name (or Batch `names`) and arguments to its provider's install template. During apply, a ready provider runs one install command per declared package, including one invocation for an entire Batch. |
+| 4. Actions | `actions.<id>.check` and `exec`, or `source`, `target` and `on_conflict` | Run the Command Action, or check the local fetch target and transfer the HTTPS source if eligible. Both kinds share one declaration order. |
+| 5. Links | `links.<id>.source`, `target`, `on_conflict`, `on_missing_parent` | Check all selected links for duplicate destinations before writing any link. Inspect sources and reconcile each destination using its conflict and parent-directory policies. |
+
+Manual packages and Command Actions use the same `check` rule. With no
+`check`, run `exec` on every apply. A check exit of 0 skips `exec`. Exit 1
+runs `exec` and, if it succeeds, runs `check` once more and requires exit 0.
+Any other initial check result fails that job.
+
+Resolution precedes execution even for conditional commands. For example, a
+missing environment variable in a selected provider's `ensure` field can
+stop `apply` or `dry-run` during planning, before `probe` runs.
+`check providers` only reads runtime values for activation and the probe.
 
 Runtime failure isolation remains local wherever later work is safe. A provider
 failure blocks only provider-backed packages that require it; unrelated
